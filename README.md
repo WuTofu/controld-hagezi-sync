@@ -231,17 +231,16 @@ After the run completes, open the **Summary** tab on the workflow run page to se
 
 ### How the workflow works
 
-The CI uses a two-job architecture:
+The CI runs a single job with these steps:
 
-1. **`check` job** — Runs `--check-updates` every 2 hours. It checks two things:
+1. **Check** — Runs `--check-updates` every 2 hours. It checks two things:
    - **Upstream changes:** Has HaGeZi updated any folder JSON?
    - **ControlD drift:** Are all configured groups still present in ControlD? (Catches manual deletions.)
-   If either is true, it saves the downloaded content to cache and triggers the `sync` job.
-2. **`sync` job** — Restores the cache from the `check` job (avoiding redundant downloads), then performs the actual ControlD imports.
+2. **Sync** — Performs the actual ControlD imports. Runs only if the check found something, or if a manual run sets `skip_check` or `no_cache`.
+3. **Save cache** — Stores the content cache for the next run. Skipped if the sync failed, so the next run detects the change again.
+4. **Keepalive** — Re-enables the scheduled workflows so GitHub doesn't disable them after 60 days without activity. Always runs, including on manual runs and when the sync failed.
 
-Cache is passed between jobs using distinct keys (`hagezi-content-check-*` → `hagezi-content-sync-*`) to avoid write collisions while ensuring the `sync` job always has fresh data.
-
-> **Note:** The `check` job requires `CONTROLD_API_TOKEN` for drift detection. It is masked automatically in GitHub Actions logs.
+> **Note:** The check step requires `CONTROLD_API_TOKEN` for drift detection. It is masked automatically in GitHub Actions logs.
 
 ### Automated cleanup
 
@@ -297,7 +296,7 @@ A separate **`Cleanup workflow runs`** workflow runs on a monthly schedule and a
 | `Timeout during import` | v2.2.0+: curl and job timeouts prevent indefinite hangs. Poll window scales with list size. |
 | `Duplicate groups created` | Fixed in v2.2.0: breaks the profile loop when group refresh fails; CI concurrency groups prevent interleaved runs. |
 | `--check-updates returns true but nothing changed upstream` | A group was manually deleted or a previous import failed silently. Drift detection (v2.2.4+) triggers sync to recreate the missing group. Check logs for `DRIFT:` messages. |
-| `--no-cache still runs the check job` | v2.2.4+: `--no-cache` forces `HAGEZI_UPDATES_AVAILABLE=true` in `--check-updates` mode, and the CI workflow bypasses the check when `no_cache` is set. |
+| `--no-cache still runs the check step` | v2.2.4+: `--no-cache` forces `HAGEZI_UPDATES_AVAILABLE=true` in `--check-updates` mode, and the CI workflow bypasses the check when `no_cache` is set. |
 | `Most Abused TLDs: HTTP 429` | v2.2.6+: raw GitHub downloads now use `GITHUB_TOKEN` authentication (5000 req/hr instead of 60). Ensure `GITHUB_TOKEN` is available in your Actions environment. |
 | `Primary returned 404, trying mirror...` | Normal during GitHub outages. The script automatically falls back to `hagezi-mirror.dnsbunker.org`. Your GitHub token is **never** sent to the mirror. |
 | `--last-updated shows "now" for all folders` | The GitHub API is unavailable and the mirror doesn't send `Last-Modified`. The script falls back to `cmp`-based detection: if content changed vs cache, timestamp is "now"; if unchanged, timestamp is the cache file's mtime. |

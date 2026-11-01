@@ -30,11 +30,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
+  sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      has_updates: ${{ steps.set-output.outputs.updates }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write # keepalive step
     steps:
       - uses: actions/checkout@v7
 
@@ -42,7 +43,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/controld-hagezi-sync
-          key: hagezi-content-check-${{ github.run_id }}
+          key: hagezi-content-${{ github.run_id }}
           restore-keys: hagezi-content-
 
       - name: Check for upstream changes
@@ -66,39 +67,8 @@ jobs:
               exit 1
           fi
 
-      - name: Set output
-        id: set-output
-        run: |
-          if [[ "${{ inputs.skip_check }}" == "true" || "${{ inputs.no_cache }}" == "true" ]]; then
-            echo "updates=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "updates=${{ steps.check.outputs.updates }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save HaGeZi content cache
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/controld-hagezi-sync
-          key: hagezi-content-check-${{ github.run_id }}
-
-  sync:
-    needs: check
-    if: ${{ needs.check.outputs.has_updates == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore HaGeZi content cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/controld-hagezi-sync
-          key: hagezi-content-sync-${{ github.run_id }}
-          restore-keys: |
-            hagezi-content-check-${{ github.run_id }}
-            hagezi-content-
-
       - name: Run sync
+        if: ${{ inputs.skip_check || inputs.no_cache || steps.check.outputs.updates == 'true' }}
         env:
           CONTROLD_API_TOKEN: ${{ secrets.CONTROLD_API_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -111,3 +81,22 @@ jobs:
           [[ -n "$PROFILE" ]] && args+=(--profile "$PROFILE")
           [[ "$NO_CACHE" == "true" ]] && args+=(--no-cache)
           bash sync-hagezi.sh "${args[@]}"
+
+      # Skipped when the sync fails, so the next run sees the change again.
+      # Runs before keepalive so a keepalive failure can't discard the cache.
+      - name: Save HaGeZi content cache
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/controld-hagezi-sync
+          key: hagezi-content-${{ github.run_id }}
+
+      # Public repos disable scheduled workflows after 60 days without activity.
+      # Re-enabling through the API is what keepalive actions do instead of empty commits.
+      # Runs on every trigger, even if an earlier step failed or the run was cancelled.
+      - name: Keep scheduled workflows enabled
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/sync.yml/enable"
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/cleanup.yml/enable"
