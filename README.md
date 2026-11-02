@@ -49,6 +49,7 @@ Automatically sync HaGeZi DNS blocklists to your ControlD profiles via the Contr
 - **Post-import validation** — polls ControlD until rule count matches the source. Retries once on mismatch; rolls back cleanly if still failing
 - **Self-healing on every run** — even "unchanged" folders are validated against ControlD. If a previous import silently failed or a group was manually deleted, it is force-synced automatically
 - **Stale group cleanup** — detects and removes leftover `_OLD` groups from interrupted runs before attempting renames
+- **Cross-folder dedupe** — ControlD allows a hostname only once per profile. When two folders mapped to the same profile share a hostname, the folder listed first in `[profile_folders]` keeps it and later folders skip it, so imports don't keep moving it back and forth
 - **Large list support** — file-based upload bypasses `ARG_MAX` for blocklists with hundreds of thousands of rules
 - **Automated cleanup** — scheduled workflow-run cleanup keeps your Actions history tidy (retains the latest run, deletes old logs/runs after 30 days or 100 runs)
 
