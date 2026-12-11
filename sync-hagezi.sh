@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
 # ControlD HaGeZi Folder Auto-Sync
-# Version: 2.3.2
-# Description: Syncs HaGeZi DNS blocklist folders by deleting and re-importing changed folders.
+# Version: 2.4.0
+# Description: Syncs HaGeZi DNS blocklist folders with rule-level diffs (import only for new folders).
 # Requirements: bash 4.3+, curl, jq, cmp
 # =============================================================================
 
 set -o pipefail
 shopt -s extglob
 
-VERSION="2.3.2"
+VERSION="2.4.0"
 
 # Bash version check
 if (( BASH_VERSINFO[0] < 4 )); then
@@ -98,16 +98,16 @@ old_name_for() {
 # ---------------------------------------------------------------------------
 
 api_call_with_retry() {
-    local method="$1" url="$2" data="${3:-}"
+    local method="$1" url="$2" data="${3:-}" ctype="${4:-application/json}"
     local retries=$API_RETRIES delay=$API_BACKOFF_BASE
     local code body retry_after
     local curl_opts=("--request" "$method" "--url" "$url" "--header" @"$AUTH_HDR_FILE" "--connect-timeout" "10" "--max-time" "300")
 
     if [[ -n "$data" ]]; then
         if [[ "$data" == @* ]]; then
-            curl_opts+=("--header" "content-type: application/json" "--data-binary" "$data")
+            curl_opts+=("--header" "content-type: $ctype" "--data-binary" "$data")
         else
-            curl_opts+=("--header" "content-type: application/json" "--data" "$data")
+            curl_opts+=("--header" "content-type: $ctype" "--data" "$data")
         fi
     fi
 
@@ -365,6 +365,92 @@ find_group_pk_by_name() {
 delete_group_by_pk() {
     [[ "$DRY_RUN" == true ]] && { log "  [DRY-RUN] Would delete folder (PK: $2)"; return 0; }
     api_call_with_retry "DELETE" "${API_BASE}/profiles/$1/groups/$2" >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# RULE-LEVEL DIFF SYNC
+# ---------------------------------------------------------------------------
+
+# Hostnames per POST /rules call. The API documents no limit; this keeps
+# each form body well under typical request-size caps.
+RULES_ADD_BATCH=500
+
+# Writes the folder's live rules (.body.rules) to $3
+get_folder_rules() {
+    local pid="$1" folder_pk="$2" out="$3" body
+    body=$(api_call_with_retry "GET" "${API_BASE}/profiles/${pid}/rules/${folder_pk}") || return 1
+    jq -e '.body.rules | type == "array"' >/dev/null 2>&1 <<< "$body" || { log "  ERROR: Unexpected rules response"; return 1; }
+    jq '.body.rules' <<< "$body" > "$out"
+}
+
+# Brings an existing folder in line with the source list: deletes rules that
+# are gone (or whose action changed), then adds the missing ones. A rule is
+# identified by hostname + do + status + via, so an action change is a
+# delete followed by an add.
+diff_sync_folder() {
+    local pid="$1" folder_pk="$2" cachefile="$3"
+    local live="$WORK_DIR/live_${folder_pk}.json"
+    local plan="$WORK_DIR/plan_${folder_pk}.json"
+    local n_del n_add host form_file
+
+    get_folder_rules "$pid" "$folder_pk" "$live" || return 1
+
+    jq -n --slurpfile live "$live" --slurpfile src "$cachefile" '
+        def key: "\(.PK)|\(.action.do)|\(.action.status)|\(.action.via // "")";
+        ($live[0] | map({key: key, value: true}) | from_entries) as $have
+        | ($src[0].rules | map({key: key, value: true}) | from_entries) as $want
+        | {
+            delete: [$live[0][] | select($want[key] == null) | .PK],
+            add: [$src[0].rules[] | select($have[key] == null)]
+                 | group_by([.action.do, .action.status, (.action.via // "")])
+                 | map({do: .[0].action.do, status: .[0].action.status,
+                        via: (.[0].action.via // ""), hosts: map(.PK)})
+          }' > "$plan" || { log "  ERROR: Failed to compute rule diff"; return 1; }
+
+    n_del=$(jq '.delete | length' "$plan")
+    n_add=$(jq '[.add[].hosts | length] | add // 0' "$plan")
+    log "  Diff: $(jq length "$live") live, $(jq '.rules | length' "$cachefile") source -> delete $n_del, add $n_add"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log "  [DRY-RUN] Would delete $n_del and add $n_add rule(s)"
+        return 0
+    fi
+
+    # Deletes first: frees custom-rule quota and clears changed-action rules
+    while IFS= read -r host; do
+        [[ -z "$host" ]] && continue
+        api_call_with_retry "DELETE" "${API_BASE}/profiles/${pid}/rules/${host}" >/dev/null \
+            || { log "  ERROR: Failed to delete rule '$host'"; return 1; }
+    done < <(jq -r '.delete[] | @uri' "$plan")
+
+    form_file="$WORK_DIR/add_form_${folder_pk}"
+    local -i i groups
+    groups=$(jq '.add | length' "$plan")
+    for (( i = 0; i < groups; i++ )); do
+        # One form body per batch, one line each
+        jq -r --argjson i "$i" --arg g "$folder_pk" --argjson n "$RULES_ADD_BATCH" '
+            .add[$i] as $a
+            | [range(0; $a.hosts | length; $n)] | .[]
+            | . as $off
+            | ["do=\($a.do)", "status=\($a.status)", "group=\($g | @uri)"]
+              + (if $a.via != "" then ["via=\($a.via | @uri)"] else [] end)
+              + ($a.hosts[$off:$off + $n] | map("hostnames%5B%5D=\(@uri)"))
+            | join("&")' "$plan" |
+        while IFS= read -r form; do
+            printf '%s' "$form" > "$form_file"
+            api_call_with_retry "POST" "${API_BASE}/profiles/${pid}/rules" "@$form_file" \
+                "application/x-www-form-urlencoded" >/dev/null || exit 1
+        done || { log "  ERROR: Failed to add rules"; return 1; }
+    done
+
+    # Verify: the folder must now hold exactly the source hostnames
+    get_folder_rules "$pid" "$folder_pk" "$live" || return 1
+    if ! jq -e -n --slurpfile live "$live" --slurpfile src "$cachefile" \
+        '($live[0] | map(.PK) | sort) == ($src[0].rules | map(.PK) | sort)' >/dev/null; then
+        log "  ERROR: Folder does not match source after diff sync ($(jq length "$live") live vs $(jq '.rules | length' "$cachefile") source)"
+        return 1
+    fi
+    log "  Verified: folder matches source ($(jq length "$live") rules)"
 }
 
 # ---------------------------------------------------------------------------
@@ -927,27 +1013,26 @@ sync_folder() {
         delete_group_by_pk "$pid" "$stale_old_pk" 2>/dev/null || true
     fi
 
+    # Existing folder: change only the rules that differ. The folder never
+    # goes missing, and nothing is counted twice against the custom-rule limit.
+    if [[ -n "$existing_pk" && "$existing_pk" != "null" ]]; then
+        if ! diff_sync_folder "$pid" "$existing_pk" "$cachefile"; then
+            log "  ERROR: Rule diff sync failed; next run retries"
+            summary_row "$pname" "$fname" "❌ Diff sync failed" "-"
+            return 1
+        fi
+        [[ "$DRY_RUN" == true ]] && { summary_row "$pname" "$fname" "✅ Success (Dry Run)" "$total_rules"; return 0; }
+        summary_row "$pname" "$fname" "✅ Success" "$total_rules"
+        return 0
+    fi
+
+    # No folder yet: import creates it with all rules
     if [[ "$DRY_RUN" == true ]]; then
-        [[ -n "$existing_pk" && "$existing_pk" != "null" ]] && log "  [DRY-RUN] Would delete existing '$name' (PK: $existing_pk)"
         log "  [DRY-RUN] Would import '$name' ($total_rules rules)"
         summary_row "$pname" "$fname" "✅ Success (Dry Run)" "$total_rules"
         return 0
     fi
 
-    # Step 1: Delete the existing folder. Importing next to it counts both
-    # copies against the 10,000 custom-rule limit, so a list over ~half the
-    # limit could never be re-imported while the old folder still exists.
-    if [[ -n "$existing_pk" && "$existing_pk" != "null" ]]; then
-        log "  Deleting existing group '$name' (PK: $existing_pk)..."
-        if ! delete_group_by_pk "$pid" "$existing_pk"; then
-            log "  ERROR: Failed to delete existing group. Aborting."
-            summary_row "$pname" "$fname" "❌ Delete Failed" "-"
-            return 1
-        fi
-    fi
-
-    # Step 2: Import with validation loop. There is no rollback: on failure
-    # the folder stays missing (or partial) and the next run re-imports it.
     new_pk=$(import_with_validation "$pid" "$name" "$cachefile" "$fname")
     if [[ -z "$new_pk" || "$new_pk" == "null" ]]; then
         log "  ERROR: Import/validation failed; folder will be re-imported next run"

@@ -22,7 +22,7 @@ Automatically sync HaGeZi DNS blocklists to your ControlD profiles via the Contr
 | **Profile targeting** | By **name** (resolves via API) | By **ID** (comma-separated) | By **ID** (comma-separated) | By **ID** (single per run) |
 | **Per-profile folder sets** | ✅ Yes (flexible, different combos per profile) | ❌ No (same lists for all) | ❌ No (same lists for all) | ❌ No (one group per run) |
 | **Dry-run / CLI** | ✅ Yes (`--dry-run`, `--profile`, many flags) | ❌ No | ❌ No (binary + Makefile) | ✅ Yes (CLI-focused) |
-| **Smart change detection + Self-healing** | ✅ **Strong** (persistent content `cmp` cache, 2-hour checker, delete-then-import of changed folders only; ControlD drift detection; self-healing validation on every run) | ⚠️ Partial (in-memory cache per run; delete-then-recreate) | ✅ Strong (workflow cache + release check; delete-then-recreate) | ⚠️ Basic (always re-imports; delete-then-recreate) |
+| **Smart change detection + Self-healing** | ✅ **Strong** (persistent content `cmp` cache, 2-hour checker, rule-level diff of changed folders only; ControlD drift detection; self-healing validation on every run) | ⚠️ Partial (in-memory cache per run; delete-then-recreate) | ✅ Strong (workflow cache + release check; delete-then-recreate) | ⚠️ Basic (always re-imports; delete-then-recreate) |
 | **Mirror fallback (GitHub outage)** | ✅ **Yes** (auto-fallback to `dnsbunker.org` mirror on 404; `Last-Modified` or `cmp`-based freshness; HTML directory listing for `--list-hagezi`) | ❌ No | ❌ No | ❌ No |
 | **Post-import validation + Large list support** | ✅ **Yes** (polls rule counts + retries; file-based upload bypasses ARG_MAX) | ❌ No | ⚠️ Basic (success logging) | ❌ No |
 | **List discovery + Freshness report** | ✅ Yes (`--list-hagezi`; detailed + GA summary) | ❌ No | ✅ Yes (`make list`; basic GA summary) | ❌ No |
@@ -45,7 +45,7 @@ Automatically sync HaGeZi DNS blocklists to your ControlD profiles via the Contr
 - **Downloads** the latest HaGeZi blocklist folder definitions (JSON)
 - **Content-aware caching** — compares downloaded JSON against a persistent cache. If unchanged, skips all ControlD API calls entirely (zero-cost no-op syncs)
 - **2-hour change detection + drift detection** — checks upstream HaGeZi changes *and* ControlD group existence. Catches manual deletions even when upstream hasn't changed
-- **Delete-then-import** — a changed folder is deleted and re-imported in one shot. Importing next to the old copy would count both against ControlD's 10,000 custom-rule limit, so lists over ~5,000 rules could never update. The folder is briefly missing during the import
+- **Rule-level diff** — a changed folder is updated in place: the script lists the folder's live rules, deletes the ones no longer in the source (or whose action changed), and adds the missing ones, then verifies the folder holds exactly the source hostnames. The folder never goes missing and nothing counts twice against ControlD's 10,000 custom-rule limit. A folder that doesn't exist yet is created with a full import
 - **Post-import validation** — polls ControlD until rule count matches the source. Retries once on mismatch; if it still fails, the next run re-imports the folder
 - **Self-healing on every run** — even "unchanged" folders are validated against ControlD. If a previous import silently failed or a group was manually deleted, it is force-synced automatically
 - **Cross-folder dedupe** — ControlD allows a hostname only once per profile. When two folders mapped to the same profile share a hostname, the folder listed first in `[profile_folders]` keeps it and later folders skip it, so imports don't keep moving it back and forth
@@ -343,6 +343,7 @@ A separate **`Cleanup workflow runs`** workflow runs on a monthly schedule and a
 
 | Version | Highlights |
 |---|---|
+| **v2.4.0** | Rule-level diff sync replaces delete-then-import for existing folders — only added/removed rules hit the API |
 | **v2.3.2** | Delete-then-import replaces the rename/rollback swap — fixes "maximum number of custom rules" for lists over ~5,000 rules |
 | **v2.3.0** | Mirror fallback — automatic fallback to `hagezi-mirror.dnsbunker.org` on GitHub 404; `Last-Modified` header + `cmp`-based freshness detection; HTML directory listing parser for `--list-hagezi` during outages; `HAGEZI_MIRROR_BASE` env/config override |
 | **v2.3.1** | `_OLD` backup name truncation — ensures atomic swap backup names never exceed ControlD's 32-character group name limit |
@@ -381,7 +382,7 @@ It does **not** support:
 <details>
 <summary><b>Known Limitations (click to expand)</b></summary>
 
-- **No rule-level diff:** We don't compare individual rules against the existing folder. If HaGeZi's JSON hasn't changed, we still perform the atomic swap (the rename/import is fast and safe).
+- **One API call per deleted rule:** ControlD's delete endpoint takes one hostname, so a large upstream removal means many calls. Adds are batched (500 hostnames per call).
 - **Bash TOML parser:** See TOML Parser Limitations above.
 
 </details>
